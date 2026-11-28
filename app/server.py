@@ -386,6 +386,20 @@ def analyze_files(files, start_ep: int = 1, pref: str = "best") -> dict:
                 if cur is None or sc > cur[3]:
                     best_by_ep[ep] = (rel, name, ep, sc)
 
+    # 4b) 补齐：同一部剧可能被拆在多个目录（如 01-14 和 15-20），
+    # 只认「最高画质那一组」会漏掉后面的集 → 其它目录里缺的集也补进来。
+    for g in pool:
+        if g in keep:
+            continue
+        numbered = counts.get(g, 0) > 0
+        for rel, name, ep in groups[g]:
+            if ep is None or (numbered and ep is None):
+                continue
+            if ep in best_by_ep:
+                continue
+            sc = quality_score(rel)
+            best_by_ep[ep] = (rel, name, ep, sc)
+
     all_targets = sorted(list(best_by_ep.values()) + extras,
                          key=lambda x: (x[2] if x[2] is not None else 99999))
     targets = [t for t in all_targets if t[2] is None or t[2] >= start_ep]
@@ -2108,9 +2122,22 @@ def do_check(slug: str) -> dict:
     local_max = max(local_best) if local_best else 0
     start_ep = store.sub_map().get(slug, 1)
 
-    # 缺集 / 可升级都只看「起始集之后」的，避免把不打算下的老集算成缺失
-    missing = [e for e in share_best
-               if e not in local_best and e >= start_ep]
+    # 探测结果可能是缓存/旧数据（best 只覆盖了部分集），集数对不上就重新探一次
+    if chosen and found and len(share_best) < found:
+        try:
+            fresh = probe_source(chosen, force=True)
+            nb = (_PROBE_BEST.get(int(chosen["id"])) or {}).get("best") or {}
+            if len(nb) > len(share_best):
+                share_best = nb
+                found = max(int(fresh.get("probe_max") or found), found)
+                print(f"[check] {slug}: 探测缓存不全，已重探（{len(share_best)} 集）",
+                      flush=True)
+        except Exception as e:
+            print(f"[check] {slug}: 重探失败 {e}", flush=True)
+
+    # 缺集 = 来源最新集号以内、本地没有的集（不要依赖 best 的 key 集合，
+    # 因为 best 只统计「被选中的那个目录」，同剧拆成多个目录时会漏集）
+    missing = [e for e in range(int(start_ep), int(found) + 1) if e not in local_best]
     upgradable = [e for e in share_best
                   if e in local_best and share_best[e] > local_best[e] and e >= start_ep]
 
