@@ -5,6 +5,23 @@
 
 ## [未发布]
 
+## [2.2.0] - 2026-11-29
+
+两个修复：缺集统计漏集、桌面端面板拉满整屏。
+
+### 修复
+
+- **同一部剧拆在多个目录时会漏集**
+  网盘分享常常把一季拆成几个目录（`01-14`、`15-20`），选源时只认「画质最高的那一组」，
+  于是后面目录里的集就被当成不存在，检查显示「已是最新」但其实还缺。
+  - 选目录时从其它目录**补齐缺的集**（质量仍按各目录自己的画质打分）
+  - 缺集判定不再依赖 `best` 的 key 集合，改成 `起始集 … 最新集号` 的区间逐个比对
+  - 探测结果明显少于已探到的总集数时，自动**强制重探**一次，避免用缓存里不全的数据做判断
+
+- **桌面端面板拉满整屏**
+  宽度 ≥900px 时，详情/来源/筛选等底部面板改为居中对话框（最大 680px 宽、76vh 高），
+  按钮区改成三列；手机上仍然是原来的底部抽屉。
+
 ## [2.1.0] - 2026-11-25
 
 夸克下载落地修复 + 窄屏优化。
@@ -71,7 +88,8 @@
 - **部署**：Docker 单容器（百度下载由内置 BaiduPCS-Go 完成），GHCR 多架构镜像，
   GitHub Actions 自动构建
 
-[未发布]: https://github.com/leeaoon168-oss/panfollow-nas/compare/v2.1.0...HEAD
+[未发布]: https://github.com/leeaoon168-oss/panfollow-nas/compare/v2.2.0...HEAD
+[2.2.0]: https://github.com/leeaoon168-oss/panfollow-nas/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/leeaoon168-oss/panfollow-nas/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/leeaoon168-oss/panfollow-nas/compare/v1.0.0...v2.0.0
 [1.0.0]: https://github.com/leeaoon168-oss/panfollow-nas/releases/tag/v1.0.0
