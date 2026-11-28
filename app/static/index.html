@@ -215,6 +215,15 @@ main{padding:11px}
  border-top:1px solid var(--line2);transform:translateY(100%);
  transition:transform .25s cubic-bezier(.2,.8,.3,1)}
 .sheet.show{transform:translateY(0)}
+/* 桌面端：面板收成居中对话框，别拉满整屏 */
+@media (min-width:900px){
+  .sheet{left:50%;right:auto;width:min(680px,calc(100vw - 64px));
+    transform:translate(-50%,100%);border:1px solid var(--line2);border-bottom:0;
+    max-height:76vh;box-shadow:0 -18px 48px rgba(0,0,0,.5)}
+  .sheet.show{transform:translate(-50%,0)}
+  .sacts{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .shead,.sbody,.sfoot{padding-left:20px;padding-right:20px}
+}
 .grab{width:36px;height:4px;border-radius:2px;background:#2E3543;margin:9px auto 2px}
 .shead{padding:6px 16px 11px;border-bottom:1px solid var(--line)}
 .shead .t{font-size:15px;font-weight:600}
