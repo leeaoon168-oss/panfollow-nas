@@ -5,6 +5,25 @@
 
 ## [未发布]
 
+## [2.2.1] - 2026-11-29
+
+补齐 2.2.0 没修全的地方，并修掉 2.2.0 自己引入的一个误报。
+
+### 修复
+
+- **一季拆多目录时仍可能漏集**：2.2.0 只在「兄弟目录集数 ≥ 主目录一半」时才合并，
+  `4K/01-14` + `1080P/15-20`（14 集 + 6 集）这种就失效。
+  现在改为看**集号能否接续**（兄弟目录里有比主目录更大的集号）或与主目录重叠过半，
+  不再用数量占比判断。
+- **来源本身缺某一集时会永远报「缺集」**：2.2.0 用 `range(起始集, 最新集号)` 逐个数，
+  作者漏传第 7 集时每轮检查都报缺 1 集，自动下载白跑、反复通知。
+  改为按「分享里真实存在的集」比对（`best` 现在是所有兄弟目录的并集，所以准确）。
+
+### 新增
+
+- `deploy/verify_episodes.py`：这组逻辑的回归测试，6 个场景（拆目录 / 高质量缺后半段 /
+  来源缺集 / 电影 / 花絮干扰 / 起始集过滤），跑 `python deploy/verify_episodes.py` 即可。
+
 ## [2.2.0] - 2026-11-29
 
 两个修复：缺集统计漏集、桌面端面板拉满整屏。
@@ -88,7 +107,8 @@
 - **部署**：Docker 单容器（百度下载由内置 BaiduPCS-Go 完成），GHCR 多架构镜像，
   GitHub Actions 自动构建
 
-[未发布]: https://github.com/leeaoon168-oss/panfollow-nas/compare/v2.2.0...HEAD
+[未发布]: https://github.com/leeaoon168-oss/panfollow-nas/compare/v2.2.1...HEAD
+[2.2.1]: https://github.com/leeaoon168-oss/panfollow-nas/compare/v2.2.0...v2.2.1
 [2.2.0]: https://github.com/leeaoon168-oss/panfollow-nas/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/leeaoon168-oss/panfollow-nas/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/leeaoon168-oss/panfollow-nas/compare/v1.0.0...v2.0.0
