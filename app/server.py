@@ -338,7 +338,23 @@ def analyze_files(files, start_ep: int = 1, pref: str = "best") -> dict:
     counts = {g: sum(1 for _, _, ep in v if ep is not None) for g, v in groups.items()}
     top = max(counts.values()) if counts else 0
     if top > 0:
-        pool = [g for g, c in counts.items() if c >= max(2, top * 0.5)]
+        # 主目录：集数达到最大目录一半的（防止剧场版/花絮混进来）
+        primary = [g for g, c in counts.items() if c >= max(2, top * 0.5)]
+        # 兄弟目录：集号能**接在**主目录后面（01-14 + 15-20），或与主目录重叠过半。
+        # 只按"集数占比"筛会漏掉 14+6 这种拆法，所以这里看集号范围而不是数量。
+        covered = {ep for g in primary for _, _, ep in groups[g] if ep is not None}
+        maxep = max(covered) if covered else 0
+        siblings = []
+        for g, c in counts.items():
+            if g in primary or c < 2 or not groups[g]:
+                continue
+            eps = [ep for _, _, ep in groups[g] if ep is not None]
+            if not eps:
+                continue
+            overlap = len(set(eps) & covered) / len(set(eps))
+            if max(eps) > maxep or overlap >= 0.5:
+                siblings.append(g)
+        pool = primary + siblings
     else:
         pool = list(groups.keys())
     if not pool:
@@ -1934,6 +1950,12 @@ def probe_source(src: dict, force: bool = False) -> dict:
             pcs("rm", pan)
         except Exception:
             pass
+        # 探测时发现链接死了 → 直接把来源标失效，省得每轮都去试死链
+        if _looks_dead(note):
+            try:
+                store.mark_source_dead(sid, note)
+            except Exception:
+                pass
     store.update_source(sid, last_probe=now, probe_note=note, **data)
     return store.get_source(sid) or src
 
@@ -1950,25 +1972,28 @@ def rank_sources(cands: list[dict], need: int = 0) -> list[dict]:
     if not good:
         return []
     q = lambda s: s.get("probe_score") or 0
+    # 覆盖要看「最新集号」而不是文件条数：只放最近 38 集的分享也能凑到 169 集
+    mx = lambda s: int(s.get("probe_max") or s.get("probe_eps") or 0)
+    n = lambda s: int(s.get("probe_eps") or 0)
 
     if need > 0:
-        cover = [s for s in good if s["probe_eps"] >= need]
+        cover = [s for s in good if mx(s) >= need]
         if cover:
-            cover.sort(key=lambda s: (-q(s), -s["probe_eps"], -(s.get("priority") or 0)))
+            cover.sort(key=lambda s: (-q(s), -mx(s), -n(s), -(s.get("priority") or 0)))
             return cover
-        most = max(s["probe_eps"] for s in good)
-        keep = [s for s in good if s["probe_eps"] >= most - 1]
-        keep.sort(key=lambda s: (-s["probe_eps"], -q(s), -(s.get("priority") or 0)))
+        top = max(mx(s) for s in good)
+        keep = [s for s in good if mx(s) >= top - 1]
+        keep.sort(key=lambda s: (-mx(s), -q(s), -n(s), -(s.get("priority") or 0)))
         return keep
 
     best_q = max(q(s) for s in good)
     tier = [s for s in good if q(s) >= best_q * 0.92]
-    max_eps = max(s["probe_eps"] for s in tier)
-    keep = [s for s in tier if s["probe_eps"] >= max_eps - 2]
+    top = max(mx(s) for s in tier)
+    keep = [s for s in tier if mx(s) >= top - 2]
     if not keep:
-        max_eps_all = max(s["probe_eps"] for s in good)
-        keep = [s for s in good if s["probe_eps"] >= max_eps_all - 2]
-    keep.sort(key=lambda s: (-q(s), -s["probe_eps"], -(s.get("priority") or 0)))
+        top_all = max(mx(s) for s in good)
+        keep = [s for s in good if mx(s) >= top_all - 2]
+    keep.sort(key=lambda s: (-q(s), -mx(s), -n(s), -(s.get("priority") or 0)))
     return keep
 
 
@@ -2001,8 +2026,30 @@ def pick_source(slug: str, force: bool = False, allow_ai: bool = True,
         return None
     chosen = ranked[0]
     used_ai = False
+    stabilized = False
 
-    if allow_ai and ai.enabled() and len(ranked) >= 2 and not (prefer_complete and need > 0):
+    # 稳定优先：当前来源没死、且能覆盖 need，就别为了"画质略高"来回切
+    # （历史上会在两条同画质来源之间抖动，每次抖动都探测一遍 + 发通知）
+    if cur and not prefer_complete:
+        cur_now = next((x for x in probed if int(x["id"]) == int(cur["id"])), None)
+        if cur_now is None:
+            try:
+                cur_now = probe_source(cur, False)
+            except Exception:
+                cur_now = None
+        if cur_now and not cur_now.get("dead"):
+            cq = cur_now.get("probe_score") or 0
+            nq = chosen.get("probe_score") or 0
+            ceps = int(cur_now.get("probe_max") or cur_now.get("probe_eps") or 0)
+            neps = int(chosen.get("probe_max") or chosen.get("probe_eps") or 0)
+            covers = (need <= 0) or ceps >= need
+            if covers and cq >= nq * 0.9 and ceps >= neps - 1:
+                chosen = cur_now
+                stabilized = True
+
+    # 已经决定沿用当前来源 / 或者没啥可比的，就别再花 token 问 AI 了
+    if (allow_ai and not stabilized and ai.enabled() and len(ranked) >= 2
+            and not (prefer_complete and need > 0)):
 
         q = lambda s: s.get("probe_score") or 0
         a, b = ranked[0], ranked[1]
@@ -2032,9 +2079,14 @@ def pick_source(slug: str, force: bool = False, allow_ai: bool = True,
               f"→ {chosen.get('label')}({chosen.get('probe_quality')})", flush=True)
         try:
             t = (store.show(slug) or {}).get("title", slug)
+            def _nm(x):
+                lab = x.get("label") or ""
+                prov = x.get("provider") or ""
+                return f"{prov}·{lab}" if lab and lab != prov else (lab or prov)
             notify.notify(f"《{t}》切换了资源来源",
-                          f"{prev.get('label')} → {chosen.get('label')}"
-                          f"（{chosen.get('probe_quality')}，{chosen.get('probe_eps')} 集）")
+                          f"{_nm(prev)} → {_nm(chosen)}"
+                          f"（{chosen.get('probe_quality')}，"
+                          f"{chosen.get('probe_max') or chosen.get('probe_eps')} 集）")
         except Exception:
             pass
     out = dict(chosen)
@@ -2123,7 +2175,7 @@ def do_check(slug: str) -> dict:
     start_ep = store.sub_map().get(slug, 1)
 
     # 探测结果可能是缓存/旧数据（best 只覆盖了部分集），集数对不上就重新探一次
-    if chosen and found and len(share_best) < found:
+    if chosen and found and (not share_best or max(share_best) < found):
         try:
             fresh = probe_source(chosen, force=True)
             nb = (_PROBE_BEST.get(int(chosen["id"])) or {}).get("best") or {}
@@ -2135,9 +2187,11 @@ def do_check(slug: str) -> dict:
         except Exception as e:
             print(f"[check] {slug}: 重探失败 {e}", flush=True)
 
-    # 缺集 = 来源最新集号以内、本地没有的集（不要依赖 best 的 key 集合，
-    # 因为 best 只统计「被选中的那个目录」，同剧拆成多个目录时会漏集）
-    missing = [e for e in range(int(start_ep), int(found) + 1) if e not in local_best]
+    # 缺集 = 分享里**确实存在**、但本地没有的集。
+    # 不用 range(start, found) —— 作者漏传某一集时那集会永远"缺"，每轮都白下载一次。
+    # best_by_ep 现在是所有兄弟目录的并集（见 analyze_files 的 4b），所以按 key 比对是准的。
+    missing = [e for e in share_best
+               if e not in local_best and int(e) >= int(start_ep)]
     upgradable = [e for e in share_best
                   if e in local_best and share_best[e] > local_best[e] and e >= start_ep]
 
@@ -3155,7 +3209,7 @@ def state():
             "src_count": len(srcs),
             "src_label": (act or {}).get("label") or "",
             "src_quality": (act or {}).get("probe_quality") or "",
-            "src_eps": (act or {}).get("probe_eps") or 0,
+            "src_eps": (act or {}).get("probe_max") or (act or {}).get("probe_eps") or 0,
             "src_labels": sorted({(x.get("label") or x.get("provider") or "未命名")
                                   for x in srcs if x.get("enabled")}),
             "src_providers": sorted({(x.get("provider") or "百度") for x in srcs if x.get("enabled")}),
