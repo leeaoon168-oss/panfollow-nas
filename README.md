@@ -3,8 +3,8 @@
 [![Docker](https://github.com/leeaoon168-oss/panfollow-nas/actions/workflows/docker.yml/badge.svg)](https://github.com/leeaoon168-oss/panfollow-nas/actions/workflows/docker.yml)
 [![CI](https://github.com/leeaoon168-oss/panfollow-nas/actions/workflows/ci.yml/badge.svg)](https://github.com/leeaoon168-oss/panfollow-nas/actions/workflows/ci.yml)
 [![ghcr](https://img.shields.io/badge/ghcr.io-panfollow--nas-2496ED?logo=docker&logoColor=white)](https://github.com/leeaoon168-oss/panfollow-nas/pkgs/container/panfollow-nas)
-[![version](https://img.shields.io/badge/version-2.2.1-blue)](https://github.com/leeaoon168-oss/panfollow-nas/releases)
-[![changelog](https://img.shields.io/badge/changelog-2.2.1-blueviolet)](CHANGELOG.md)
+[![version](https://img.shields.io/badge/version-2.3-blue)](https://github.com/leeaoon168-oss/panfollow-nas/releases)
+[![changelog](https://img.shields.io/badge/changelog-2.3-blueviolet)](CHANGELOG.md)
 [![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![fnOS](https://img.shields.io/badge/开发与验证-fnOS%20%E9%A3%9E%E7%89%9B-4FD3A0)](https://www.fnnas.com/)
 
