@@ -20,8 +20,11 @@ import traceback
 from pathlib import Path
 
 import httpx
-from fastapi import FastAPI
-from fastapi.responses import FileResponse, JSONResponse
+import hashlib
+
+from fastapi import FastAPI, Request
+from starlette.middleware.gzip import GZipMiddleware
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel
 
 import ai
@@ -200,6 +203,8 @@ _PCS_LOCK = threading.Lock()
 _STATE = {"refreshing": False, "syncing": False}
 
 app = FastAPI(title="PanFollow")
+# 状态接口 500KB 左右，gzip 后约 40KB，手机上明显更快
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 
 # ---------- 工具 ----------
@@ -569,8 +574,17 @@ def local_ep_scores(slug: str) -> dict[int, int]:
     return m
 
 
+_LOCAL_STAT_CACHE: dict[str, tuple[float, int, int]] = {}
+_STATE_RESP = {"ts": 0.0, "etag": "", "body": b""}   # /api/state 整份响应缓存
+
+
 def local_stat(slug: str) -> tuple[int, int]:
     """返回 (文件数, 总字节)。残缺/空壳/错误页都不算。"""
+    # /api/state 每次要给 794 部剧各扫一遍目录（约 0.3s），结果缓存 10 秒
+    _now = time.time()
+    _hit = _LOCAL_STAT_CACHE.get(slug)
+    if _hit and _now - _hit[0] < 10:
+        return _hit[1], _hit[2]
     d = show_root(slug)
     if not d.exists():
         return 0, 0
@@ -586,6 +600,7 @@ def local_stat(slug: str) -> tuple[int, int]:
             size += p.stat().st_size
         except OSError:
             pass
+    _LOCAL_STAT_CACHE[slug] = (_now, n, size)
     return n, size
 
 
@@ -1218,6 +1233,74 @@ def _size_txt(n) -> str:
     return f"{n:.2f}TB"
 
 
+_ARIA_SEEN: dict[str, float] = {}
+
+
+def aria_count(dir_path: str) -> int:
+    """这个目录下还剩几个 aria2 任务（active + waiting）。"""
+    ar = aria()
+    n = 0
+    try:
+        for it in (ar._call("aria2.tellActive", []) or []) + \
+                  (ar._call("aria2.tellWaiting", [0, 200]) or []):
+            if str(it.get("dir") or "") == dir_path:
+                n += 1
+    except Exception:
+        pass
+    return n
+
+
+def aria_progress(dir_path: str) -> int:
+    """这个目录下所有 aria2 任务已下载的总字节数（用来判断"真的在动吗"）。"""
+    ar = aria()
+    tot = 0
+    try:
+        items = (ar._call("aria2.tellActive", []) or []) + \
+                (ar._call("aria2.tellWaiting", [0, 200]) or [])
+        for it in items:
+            if str(it.get("dir") or "") == dir_path:
+                tot += int(it.get("completedLength") or 0)
+    except Exception:
+        pass
+    return tot
+
+
+def aria_purge_stalled(idle_seconds: float = 120) -> int:
+    """清掉「取不到元数据」的僵死任务（totalLength=0 且卡了很久），否则它们会一直占着 active。"""
+    ar = aria()
+    now = time.time()
+    removed = 0
+    try:
+        items = (ar._call("aria2.tellActive", []) or []) + \
+                (ar._call("aria2.tellWaiting", [0, 200]) or [])
+    except Exception:
+        return 0
+    alive = set()
+    for it in items:
+        gid = str(it.get("gid") or "")
+        if not gid:
+            continue
+        alive.add(gid)
+        total = int(it.get("totalLength") or 0)
+        if total > 0:
+            _ARIA_SEEN.pop(gid, None)
+            continue
+        first = _ARIA_SEEN.setdefault(gid, now)
+        if now - first > idle_seconds:
+            try:
+                ar._call("aria2.remove", [gid])
+                _ARIA_SEEN.pop(gid, None)
+                removed += 1
+                name = str(((it.get("files") or [{}])[0]).get("path") or "").split("/")[-1]
+                print(f"[aria] 清掉僵死任务: {name[:60]}", flush=True)
+            except Exception:
+                pass
+    for gid in list(_ARIA_SEEN):
+        if gid not in alive:
+            _ARIA_SEEN.pop(gid, None)
+    return removed
+
+
 def aria_purge_unwritable() -> None:
     """清掉 aria2 里「目录在容器外」的僵尸任务（它们会永远卡在 active）。"""
     ar = aria()
@@ -1323,7 +1406,11 @@ def download_show_quark(slug: str, sh: dict, src: dict) -> None:
             jobs.append((zname, p, True))
 
     if not jobs:
-        set_phase(slug, "完成", f"夸克：本地已齐（{len(have_eps)} 集）")
+        set_phase(slug, "完成", f"本地已齐（{len(have_eps)} 集）")
+        try:
+            store.touch_policy(slug, new_eps=0, upgradable=0)
+        except Exception:
+            pass
         print(f"[quark] {slug}: 本地已齐，无需下载", flush=True)
         return
 
@@ -1366,24 +1453,57 @@ def download_show_quark(slug: str, sh: dict, src: dict) -> None:
         set_phase(slug, "失败", f"夸克：取链失败（{link_err[:70]}）")
         raise RuntimeError(f"夸克取链失败：{link_err[:140]}")
 
-    # 等这批在暂存区下完
-    deadline = time.time() + 8 * 3600
+    # 等这批在暂存区下完：看"已下载字节"有没有涨，而不是只看文件数
+    deadline = time.time() + 3 * 3600
     last = 0
+    last_bytes = -1
+    last_move = time.time()
+    stage_s = str(stage)
+    retries = 0
     while time.time() < deadline:
         have = sum(1 for n, _, _ in jobs
                    if (stage / n).exists() and not Path(str(stage / n) + ".aria2").exists())
         if have != last:
             last = have
+            last_move = time.time()
             set_phase(slug, "下载中", f"夸克 {have}/{len(jobs)} 已下载")
+
+        # 只清「长时间取不到元数据」的，别误杀响应慢的
+        aria_purge_stalled(300)
+        got = aria_progress(stage_s)
+        if got != last_bytes:
+            last_bytes = got
+            last_move = time.time()
         if have >= len(jobs):
             break
-        if not busy_aria():
-            time.sleep(4)
-            have2 = sum(1 for n, _, _ in jobs
-                        if (stage / n).exists() and not Path(str(stage / n) + ".aria2").exists())
-            if have2 <= last:
-                break
-        time.sleep(6)
+
+        live = aria_count(stage_s)
+        if live == 0:
+            # 队列空了但没下完：多半是链接临时失效或任务被清理，补一次队再试
+            if retries < 2:
+                retries += 1
+                readded = 0
+                for name, path, is_zip in jobs:
+                    f2 = stage / name
+                    if f2.exists() and not Path(str(f2) + ".aria2").exists():
+                        continue
+                    try:
+                        aria().add(a.link(path), stage_s, out=name)
+                        readded += 1
+                    except Exception as e:
+                        print(f"[quark] {slug}: 补队失败 {name}: {e}", flush=True)
+                print(f"[quark] {slug}: 队列空了，补队 {readded} 个（第 {retries} 次）", flush=True)
+                if readded:
+                    last_move = time.time()
+                    time.sleep(8)
+                    continue
+
+        idle = time.time() - last_move
+        if idle > 900:                   # 15 分钟没任何进展，别死等
+            print(f"[quark] {slug}: 15 分钟没进展，放弃这一批", flush=True)
+            set_phase(slug, "失败", f"夸克下载停滞：{have}/{len(jobs)} 完成，链接无响应")
+            break
+        time.sleep(8)
 
     # 搬到资源目录 + 大小对账
     moved, move_err = 0, ""
@@ -1837,6 +1957,11 @@ def scheduler() -> None:
     time.sleep(25)
     while True:
         try:
+            # 顺手清掉 aria2 里取不到元数据的僵死任务（它们会永远占着 active）
+            try:
+                aria_purge_stalled(180)
+            except Exception:
+                pass
             # 抓文档要开 Chromium，和下载抢 fds，下载中就先等一会儿
             waited = 0
             while busy_downloading() and waited < 1800:
@@ -1906,6 +2031,8 @@ def probe_source(src: dict, force: bool = False) -> dict:
             data = {"probe_eps": eps_n, "probe_max": ep,
                     "probe_quality": an["label"], "probe_score": an.get("score") or 0,
                     "probe_bytes": tot}
+            # 关键：把每集的画质表也记下来，否则 check 时 share_best 为空 → 永远"缺 0 集"
+            _PROBE_BEST[sid] = {"best": best, "ts": now}
             store.update_source(sid, last_probe=now, probe_note="夸克·免登录探测",
                                 **data)
             print(f"[probe] {slug}: 夸克 {eps_n} 集 · {an['label']}", flush=True)
@@ -2015,6 +2142,14 @@ def pick_source(slug: str, force: bool = False, allow_ai: bool = True,
     srcs = store.revivable_sources(slug)  # 已排除死链，新链接优先
     if not srcs:
         return None
+    # 用户指定了"只用某个网盘"，就只在那里面挑；那个网盘没有可用来源时回退到全部
+    prefer = (store.get_meta(f"prefer:{slug}", "") or "").strip()
+    if prefer and not prefer_complete:
+        only = [x for x in srcs if (x.get("provider") or "") == prefer]
+        if only:
+            srcs = only
+        else:
+            print(f"[pick] {slug}: 指定了 {prefer}，但没有可用来源，回退到全部", flush=True)
     if prefer_complete:
         force = True
         pick_n = 8
@@ -2030,7 +2165,8 @@ def pick_source(slug: str, force: bool = False, allow_ai: bool = True,
 
     # 稳定优先：当前来源没死、且能覆盖 need，就别为了"画质略高"来回切
     # （历史上会在两条同画质来源之间抖动，每次抖动都探测一遍 + 发通知）
-    if cur and not prefer_complete:
+    _pref = (store.get_meta(f"prefer:{slug}", "") or "").strip()
+    if cur and not prefer_complete and (not _pref or (cur.get("provider") or "") == _pref):
         cur_now = next((x for x in probed if int(x["id"]) == int(cur["id"])), None)
         if cur_now is None:
             try:
@@ -2192,8 +2328,13 @@ def do_check(slug: str) -> dict:
     # best_by_ep 现在是所有兄弟目录的并集（见 analyze_files 的 4b），所以按 key 比对是准的。
     missing = [e for e in share_best
                if e not in local_best and int(e) >= int(start_ep)]
+    # 只有画质明显更高才算「可升级」。
+    # 用绝对分差而不是百分比：命名差异只有 ±20 分（4K vs 4K.HDR 是 +200），
+    # 百分比阈值（8% ≈ 320 分）会把"4K → 4K·HDR"这种真升级也挡掉。
     upgradable = [e for e in share_best
-                  if e in local_best and share_best[e] > local_best[e] and e >= start_ep]
+                  if e in local_best
+                  and (share_best[e] - local_best[e]) >= 150
+                  and e >= start_ep]
 
     store.touch_policy(slug, last_check=int(time.time()), last_found=found,
                        new_eps=len(missing), upgradable=len(upgradable))
@@ -2225,6 +2366,10 @@ def check_loop() -> None:
     time.sleep(45)
     while True:
         try:
+            try:
+                aria_purge_stalled(180)
+            except Exception:
+                pass
             now = time.time()
             subs = set(store.subscribed())
             pols = store.all_policy()
@@ -2263,6 +2408,27 @@ def _startup() -> None:
     threading.Thread(target=_worker, daemon=True).start()
     threading.Thread(target=scheduler, daemon=True).start()
     threading.Thread(target=check_loop, daemon=True).start()
+
+    # 重启后把「上次检查发现有缺集」的剧重新排进队列（下载到一半被打断也能续上）
+    def _resume_pending() -> None:
+        time.sleep(20)
+        try:
+            n = 0
+            for slug in store.subscribed():
+                pol = store.get_policy(slug) or {}
+                if not pol.get("auto_dl"):
+                    continue
+                if int(pol.get("new_eps") or 0) > 0 or int(pol.get("upgradable") or 0) > 0:
+                    if enqueue(slug):
+                        n += 1
+                    if n >= 3:
+                        break
+            if n:
+                print(f"[startup] 续传 {n} 部（上次有缺集）", flush=True)
+        except Exception:
+            print(traceback.format_exc(), flush=True)
+
+    threading.Thread(target=_resume_pending, daemon=True).start()
 
 
 NO_CACHE = {"Cache-Control": "no-store, must-revalidate"}
@@ -2377,6 +2543,13 @@ def quark_test():
                 "first": [f[1] for f in files[:3]]}
     except Exception as e:
         return {"ok": False, "error": f"{type(e).__name__}: {e}", "verify": v}
+
+
+@app.get("/preview")
+def preview_page():
+    """设计稿预览：只读，用来对比几套 UI 方案。"""
+    return FileResponse(Path(__file__).parent / "static" / "preview.html",
+                        headers=NO_CACHE)
 
 
 @app.get("/settings")
@@ -2952,8 +3125,18 @@ def refresh_doc(req: DocReq):
 def get_sources(slug: str):
     rows = store.list_sources(slug)
     act = next((r for r in rows if r.get("active")), None)
+    provs = {}
+    for r in rows:
+        p0 = r.get("provider") or "百度"
+        info = provs.setdefault(p0, {"provider": p0, "total": 0, "live": 0, "eps": 0})
+        info["total"] += 1
+        if not r.get("dead"):
+            info["live"] += 1
+            info["eps"] = max(info["eps"], int(r.get("probe_max") or r.get("probe_eps") or 0))
     return {"ok": True, "sources": rows, "active": act["id"] if act else 0,
-            "ai": ai.enabled(), "reason": store.get_meta(f"aireason:{slug}", "")}
+            "ai": ai.enabled(), "reason": store.get_meta(f"aireason:{slug}", ""),
+            "prefer": store.get_meta(f"prefer:{slug}", "") or "",
+            "providers": sorted(provs.values(), key=lambda x: -x["live"])}
 
 
 @app.post("/api/sources")
@@ -2989,6 +3172,24 @@ def lock_source(req: LockReq):
     if req.locked:
         store.set_active(src["slug"], req.id)
     return {"ok": True, "locked": req.locked}
+
+
+class PreferReq(BaseModel):
+    slug: str
+    provider: str = ""      # "" = 自动
+
+
+@app.post("/api/sources/prefer")
+def set_source_prefer(req: PreferReq):
+    """限定这部剧只用某个网盘（百度 / 夸克），空字符串＝恢复自动。"""
+    prov = (req.provider or "").strip()
+    store.set_meta(f"prefer:{req.slug}", prov)
+    # 换偏好后重新选一次，避免还挂在旧网盘的来源上
+    try:
+        pick_source(req.slug, force=True)
+    except Exception as e:
+        print(f"[prefer] {req.slug}: 重选失败 {e}", flush=True)
+    return {"ok": True, "prefer": prov}
 
 
 @app.post("/api/sources/activate")
@@ -3157,7 +3358,17 @@ def delete_files(req: DeleteReq):
 
 
 @app.get("/api/state")
-def state():
+def state(request: Request):
+    # 前端每 8 秒拉一次 500KB，3 秒内的重复请求直接复用
+    _now = time.time()
+    _c = _STATE_RESP
+    _fresh = request.query_params.get("fresh") in ("1", "true", "yes")
+    if _c["body"] and not _fresh and _now - _c["ts"] < 5:
+        hdr = {"ETag": '"%s"' % _c["etag"], "Cache-Control": "no-store"}
+        if request.headers.get("if-none-match", "").strip('"') == _c["etag"]:
+            return Response(status_code=304, headers=hdr)
+        return Response(content=_c["body"], media_type="application/json", headers=hdr)
+
     subs = set(store.subscribed())
     ep_map = store.sub_map()
     dest_map = store.all_dest()
@@ -3221,7 +3432,7 @@ def state():
         free_gb = None
 
     a = aria()
-    return JSONResponse({
+    payload = {
         "shows": out,
         "last_refresh": int(store.get_meta("last_refresh", "0") or 0),
         "last_sync": int(store.get_meta("last_sync", "0") or 0),
@@ -3233,7 +3444,15 @@ def state():
         "paused": _PAUSED["on"],
         "next_sync": int(_NEXT_SYNC["ts"]),
         "free_gb": free_gb,
-    })
+    }
+    # 整份状态有 500KB 左右，前端每 8 秒拉一次：算个 ETag，没变就回 304
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    etag = hashlib.md5(body).hexdigest()[:16]
+    hdr = {"ETag": '"%s"' % etag, "Cache-Control": "no-store"}
+    _STATE_RESP.update(ts=time.time(), etag=etag, body=body)
+    if request.headers.get("if-none-match", "").strip('"') == etag:
+        return Response(status_code=304, headers=hdr)
+    return Response(content=body, media_type="application/json", headers=hdr)
 
 
 class TidyReq(BaseModel):
