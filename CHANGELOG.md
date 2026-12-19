@@ -5,6 +5,30 @@
 
 ## [未发布]
 
+## [2.3.1] - 2026-12-19
+
+一组小问题修复（界面状态、画质比较、缓存）。
+
+### 修复
+
+- **界面卡在「排队中 / 下载中」的幽灵阶段**：进程重启、任务被取消或 worker 异常后，
+  阶段还留在内存里，界面上一直显示在下载其实什么都没发生。
+  新增 `phase_reconcile()`：不在队列且超过 180 秒的「排队中」、worker 心跳停了超过 120 秒的、
+  活跃阶段超过 4 小时的，一律清掉；worker 主循环补了心跳。
+  （我另外在 `set_phase()` 里也续了心跳——否则一次超过 2 分钟的下载会被误判成 worker 已死，
+  把后面正常排队的剧的「排队中」清掉。）
+- **无画质标记的本地文件被当成「低画质」反复重下**：像 `S01E18.mp4` 这类文件名没有 4K/HDR，
+  分数只有 100，分享里随便一个 4K 都显得"值得升级"，于是每轮都重下同一集。
+  现在只有**本地文件名里确实带画质标记**的集才参与「可升级」判断。
+- **下载完成后界面不及时刷新**：新增 `invalidate_cache(slug)`，文件有变动时清掉
+  目录扫描 / 状态响应缓存，界面立刻看到新文件。
+- `local_ep_scores()` 加了 10 秒结果缓存（之前每次状态刷新都要扫一遍硬盘）。
+
+### 其它
+
+- `AUTO_SYNC=0` 时日志/提示改成「批量同步已关闭，单剧仍按各自策略自动下载」，与实际行为一致
+- `/api/check` 的返回补上 `local_max_ep`（本地最大集号），日志打印本地集号范围
+
 ## [2.3.0] - 2026-12-06
 
 三处修复 + 几项可用性改进。三个 bug 都是通用的（与具体分享无关）。
@@ -135,7 +159,8 @@
 - **部署**：Docker 单容器（百度下载由内置 BaiduPCS-Go 完成），GHCR 多架构镜像，
   GitHub Actions 自动构建
 
-[未发布]: https://github.com/leeaoon168-oss/panfollow-nas/compare/v2.3.0...HEAD
+[未发布]: https://github.com/leeaoon168-oss/panfollow-nas/compare/v2.3.1...HEAD
+[2.3.1]: https://github.com/leeaoon168-oss/panfollow-nas/compare/v2.3.0...v2.3.1
 [2.3.0]: https://github.com/leeaoon168-oss/panfollow-nas/compare/v2.2.1...v2.3.0
 [2.2.1]: https://github.com/leeaoon168-oss/panfollow-nas/compare/v2.2.0...v2.2.1
 [2.2.0]: https://github.com/leeaoon168-oss/panfollow-nas/compare/v2.1.0...v2.2.0
