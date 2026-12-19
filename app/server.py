@@ -160,6 +160,35 @@ def quality_info(text: str) -> tuple[int, int, str]:
     return base, score, (label or "未知画质")
 
 
+def has_quality_mark(text: str) -> bool:
+    """文件名/路径里有没有写画质（4K / 2160p / HDR / 1080p…）。
+    没写的（比如 S01E18.mp4）分数只有 100，不能当"低画质"去比。"""
+    t = re.sub(r"\s+", "", (text or "").lower())
+    if any(re.search(pat, t) for pat, _, _ in Q_RES):
+        return True
+    return bool(re.search(r"hdr|杜比|dolby|高码率|臻彩|蓝光|remux", t))
+
+
+def local_qual_map(slug: str) -> dict[int, bool]:
+    """本地每集是否带画质标记（名字里有 4K / HDR 等）。
+    /api/check 用它决定某集能不能参与「可升级」判断。"""
+    root = show_root(slug)
+    m: dict[int, bool] = {}
+    if not root.exists():
+        return m
+    for p in root.rglob("*"):
+        if not p.is_file() or p.name.endswith(PARTIAL_SUFFIX):
+            continue
+        if is_partial(p) or not is_valid_media(p):
+            continue
+        e = parse_ep(p.name)
+        if not e:
+            continue
+        has = has_quality_mark(p.name)
+        m[e] = bool(m.get(e) or has)
+    return m
+
+
 def quality_score(text: str) -> int:
     return quality_info(text)[1]
 
@@ -554,11 +583,19 @@ def drop_partial(p: Path) -> None:
             pass
 
 
+_LOCAL_EPS_CACHE: dict[str, tuple[float, dict[int, int]]] = {}
+
+
 def local_ep_scores(slug: str) -> dict[int, int]:
-    """本地每一集的最高画质分（残缺/空壳文件不算）。"""
+    """本地每一集的最高画质分（残缺/空壳文件不算）。结果缓存 10 秒。"""
+    _now = time.time()
+    _hit = _LOCAL_EPS_CACHE.get(slug)
+    if _hit and _now - _hit[0] < 10:
+        return dict(_hit[1])
     root = show_root(slug)
     m = {}
     if not root.exists():
+        _LOCAL_EPS_CACHE[slug] = (_now, {})
         return m
     for p in root.rglob("*"):
         if not p.is_file() or p.name.endswith(PARTIAL_SUFFIX):
@@ -571,6 +608,7 @@ def local_ep_scores(slug: str) -> dict[int, int]:
         sc = quality_score(str(p.relative_to(root)))
         if sc > m.get(e, 0):
             m[e] = sc
+    _LOCAL_EPS_CACHE[slug] = (_now, dict(m))
     return m
 
 
@@ -1181,9 +1219,65 @@ def pcs_download(slug: str, src: str, dst: str, timeout: int = 6 * 3600) -> tupl
     return code, out
 
 
+def invalidate_cache(slug: str = "") -> None:
+    """文件有变动时清掉目录扫描/状态缓存，让界面立刻看到最新结果。"""
+    try:
+        if slug:
+            _LOCAL_STAT_CACHE.pop(slug, None)
+            _LOCAL_EPS_CACHE.pop(slug, None)
+        else:
+            _LOCAL_STAT_CACHE.clear()
+            _LOCAL_EPS_CACHE.clear()
+        _STATE_RESP.update(ts=0.0, etag="", body=b"")
+    except Exception:
+        pass
+
+
 def set_phase(slug: str, phase: str, msg: str = "") -> None:
     _PHASES[slug] = {"phase": phase, "msg": msg[:300], "ts": int(time.time())}
+    # 下载过程中 worker 一直在跑、一直在刷新阶段，所以这里也要续心跳：
+    # 否则一次超过 120 秒的下载会让 phase_reconcile 误以为 worker 死了，
+    # 把后面正常排队中的剧的「排队中」阶段清掉。
+    try:
+        _WORKER_BEAT["ts"] = time.time()
+    except Exception:
+        pass
     print(f"[{slug[:20]}] {phase} {msg[:100]}", flush=True)
+
+
+_ACTIVE_PHASES = ("排队中", "清理网盘暂存", "转存中", "列目录", "下载中", "取消中")
+_QUEUED_AT: dict[str, float] = {}       # 入队时间，用来判断「排队中」是否已超时变幽灵
+
+
+_WORKER_BEAT = {"ts": time.time()}
+
+
+def phase_reconcile(queued_at_fallback: float = 0.0) -> list[str]:
+    """把「显示排队中/下载中，但其实不在队列里」的幽灵阶段清掉。
+
+    判定幽灵的两条证据（任一成立）：
+      1) phase 是 排队中，但 _QUEUED（正在队列里）里没有它，且已超过 180 秒；
+      2) 所有「活跃」阶段都超过 4 小时没更新（下载本身也在超时上限内，不可能这么久）。
+    """
+    now = time.time()
+    ghost = []
+    for slug, v in list(_PHASES.items()):
+        ph = v.get("phase") or ""
+        if ph not in _ACTIVE_PHASES:
+            continue
+        age = now - float(v.get("ts") or 0)
+        if ph in ("排队中", "取消中"):
+            # 不在 _QUEUED（=已不在队列）且超过 180 秒 → 幽灵
+            # 或者 worker 心跳已经停了超过 120 秒 → 队列里的也不会被消费，也清掉
+            dead_worker = (now - float(_WORKER_BEAT.get("ts") or 0)) > 120
+            if (slug not in _QUEUED and age > 180) or dead_worker:
+                ghost.append(slug)
+        elif age > 4 * 3600:
+            ghost.append(slug)
+    for slug in ghost:
+        _PHASES.pop(slug, None)
+        print(f"[phase] {slug}: 清掉幽灵阶段（不在队列但显示活跃）", flush=True)
+    return ghost
 
 
 def pcs(*args, timeout: int = 600) -> tuple[int, str]:
@@ -1406,6 +1500,7 @@ def download_show_quark(slug: str, sh: dict, src: dict) -> None:
             jobs.append((zname, p, True))
 
     if not jobs:
+        invalidate_cache(slug)
         set_phase(slug, "完成", f"本地已齐（{len(have_eps)} 集）")
         try:
             store.touch_policy(slug, new_eps=0, upgradable=0)
@@ -1542,6 +1637,7 @@ def download_show_quark(slug: str, sh: dict, src: dict) -> None:
     have_video = len(local_files(slug))
     shutil.rmtree(stage, ignore_errors=True)
     if moved >= len(jobs):
+        invalidate_cache(slug)
         set_phase(slug, "完成", f"夸克：本次落盘 {moved} 个，本地共 {have_video} 个")
         print(f"[quark] {slug}: 完成，搬移 {moved}/{len(jobs)}", flush=True)
         try:
@@ -1794,6 +1890,7 @@ def download_show(slug: str, _fallback_used: bool = False) -> None:
     if not todo:
         if not PAN_KEEP:
             pcs("rm", pan)
+        invalidate_cache(slug)
         set_phase(slug, "完成", f"已是最佳画质 · {best_label} · {len(targets)} 集")
         store.touch_policy(slug, last_done=int(time.time()), new_eps=0, upgradable=0)
         return
@@ -1858,6 +1955,7 @@ def download_show(slug: str, _fallback_used: bool = False) -> None:
     if errors:
         msg += f"（{len(errors)} 个失败）"
     store.touch_policy(slug, last_done=int(time.time()), new_eps=0, upgradable=0)
+    invalidate_cache(slug)
     set_phase(slug, "完成", msg)
     notify.notify(f"《{sh['title']}》下载完成" if not errors else f"《{sh['title']}》部分完成",
                   f"{msg}\n目录：{show_root(slug)}")
@@ -1865,9 +1963,12 @@ def download_show(slug: str, _fallback_used: bool = False) -> None:
 
 def _worker() -> None:
     while True:
+        _WORKER_BEAT["ts"] = time.time()      # 心跳：让 phase_reconcile 知道 worker 还活着
         while _PAUSED["on"]:
+            _WORKER_BEAT["ts"] = time.time()
             time.sleep(2)
         slug = _QUEUE.get()
+        _WORKER_BEAT["ts"] = time.time()
         _QUEUED.discard(slug)
         sh = store.show(slug) or {}
         try:
@@ -1891,6 +1992,7 @@ def _worker() -> None:
             except Exception:
                 pass
         finally:
+            _WORKER_BEAT["ts"] = time.time()
             _QUEUE.task_done()
         time.sleep(1.0)
 
@@ -1929,8 +2031,8 @@ def do_sync() -> dict:
             dead.append(sh.get("title") or s)
             set_phase(s, "链接失效", "文档里的分享链接已失效，等更新出新链接")
             continue
-        set_phase(s, "排队中")
         if enqueue(s):
+            set_phase(s, "排队中")
             n += 1
     store.set_meta("last_sync", str(int(time.time())))
     out = {"ok": True, "queued": n, "busy": len(busy), "subscribed": len(slugs),
@@ -1962,6 +2064,10 @@ def scheduler() -> None:
                 aria_purge_stalled(180)
             except Exception:
                 pass
+            try:
+                phase_reconcile()
+            except Exception:
+                pass
             # 抓文档要开 Chromium，和下载抢 fds，下载中就先等一会儿
             waited = 0
             while busy_downloading() and waited < 1800:
@@ -1972,7 +2078,8 @@ def scheduler() -> None:
             if AUTO_SYNC:
                 print("[scheduler] sync", do_sync(), flush=True)
             else:
-                print(f"[scheduler] 自动下载已关闭，只抓文档（每 {REFRESH_HOURS:g}h）", flush=True)
+                print(f"[scheduler] 批量同步已关闭（AUTO_SYNC=0），只抓文档（每 {REFRESH_HOURS:g}h）；"
+                      f"单剧仍按各自策略自动下载", flush=True)
         except Exception:
             print(traceback.format_exc(), flush=True)
         _NEXT_SYNC["ts"] = time.time() + interval
@@ -2329,16 +2436,21 @@ def do_check(slug: str) -> dict:
     missing = [e for e in share_best
                if e not in local_best and int(e) >= int(start_ep)]
     # 只有画质明显更高才算「可升级」。
-    # 用绝对分差而不是百分比：命名差异只有 ±20 分（4K vs 4K.HDR 是 +200），
-    # 百分比阈值（8% ≈ 320 分）会把"4K → 4K·HDR"这种真升级也挡掉。
+    # 可升级 = 本地确实有「画质标记」、且分享的画质明显更高（≥150 分）。
+    # 名字没画质标记的（S01E18.mp4 → 100 分）无法比较，跳过，
+    # 否则 100→4020 会被当成可升级而每轮重下（风生水起就卡在这）。
+    _lqt = local_qual_map(slug)
     upgradable = [e for e in share_best
-                  if e in local_best
-                  and (share_best[e] - local_best[e]) >= 150
-                  and e >= start_ep]
+                  if e in local_best and e >= start_ep
+                  and _lqt.get(int(e), False)
+                  and (share_best[e] - local_best[e]) >= 150]
 
     store.touch_policy(slug, last_check=int(time.time()), last_found=found,
                        new_eps=len(missing), upgradable=len(upgradable))
-    print(f"[check] {slug}: 分享 {found} 集/{info.get('label')}，本地 {local_max} 集，"
+    _rng = (f"（第 {min(local_best)}~{max(local_best)} 集）"
+            if local_best and len(local_best) > 1 else "")
+    print(f"[check] {slug}: 分享 {found} 集/{info.get('label')}，"
+          f"本地 {len(local_best)} 集{_rng}，"
           f"缺 {len(missing)} 集，可升级 {len(upgradable)} 集", flush=True)
 
     work = bool(missing or upgradable)
@@ -2356,7 +2468,8 @@ def do_check(slug: str) -> dict:
                 if enqueue(slug):
                     print(f"[check] {slug}: 自动下载已入队（缺 {len(missing)}，升级 {len(upgradable)}）",
                       flush=True)
-    return {"ok": True, "found": found, "local": local_max,
+    return {"ok": True, "found": found, "local": len(local_best),
+            "local_max_ep": local_max,
             "new": len(missing), "upgradable": len(upgradable),
             "auto": bool(pol.get("auto_dl"))}
 
@@ -2368,6 +2481,10 @@ def check_loop() -> None:
         try:
             try:
                 aria_purge_stalled(180)
+            except Exception:
+                pass
+            try:
+                phase_reconcile()
             except Exception:
                 pass
             now = time.time()
@@ -2420,6 +2537,7 @@ def _startup() -> None:
                     continue
                 if int(pol.get("new_eps") or 0) > 0 or int(pol.get("upgradable") or 0) > 0:
                     if enqueue(slug):
+                        set_phase(slug, "排队中", "启动续传")
                         n += 1
                     if n >= 3:
                         break
@@ -2863,9 +2981,12 @@ def status_panel(force: int = 0):
     d["queue"] = {"paused": _PAUSED["on"], "active": active,
                   "waiting": _QUEUE.qsize(), "next_sync": int(_NEXT_SYNC["ts"]),
                   "refresh_hours": REFRESH_HOURS, "auto_sync": AUTO_SYNC}
+    _nf = notify.failure_state()
     d["notify"] = {"type": settings.get("notify_type", ""),
                    "key": bool(settings.get("notify_key", "")),
-                   "on": notify.configured()}
+                   "on": notify.configured(),
+                   "fails": _nf.get("n", 0),
+                   "last_error": _nf.get("last", "")}
     d["settings"] = {"download_root": settings.get("download_root", "") or str(DL_ROOT),
                      "min_free_gb": settings.get("min_free_gb", "")}
     return d
@@ -3280,6 +3401,7 @@ def delete_files_by_name(req: DelFilesReq):
                     sub.rmdir()
             except OSError:
                 pass
+    invalidate_cache(req.slug)
     n, _ = local_stat(req.slug)
     set_phase(req.slug, "已删除" if n == 0 else "完成", f"删了 {removed} 个，还剩 {n} 个")
     return {"ok": True, "removed": removed, "freed": freed, "left": n}
@@ -3369,6 +3491,12 @@ def state(request: Request):
             return Response(status_code=304, headers=hdr)
         return Response(content=_c["body"], media_type="application/json", headers=hdr)
 
+    # 界面每次拉数据时顺手对账：清掉不真实的「排队中」幽灵阶段
+    try:
+        phase_reconcile()
+    except Exception:
+        pass
+
     subs = set(store.subscribed())
     ep_map = store.sub_map()
     dest_map = store.all_dest()
@@ -3380,6 +3508,7 @@ def state(request: Request):
     for s in shows:
         ph = _PHASES.get(s["slug"]) or {}
         n, size = local_stat(s["slug"])
+        _eps_now = sorted(local_ep_scores(s["slug"]).keys())
         pol = pol_map.get(s["slug"]) or {}
         if not pol.get("last_done") and n > 0:
             _ts = newest_ts(s["slug"])
@@ -3402,6 +3531,9 @@ def state(request: Request):
             "total_eps": int(s.get("total_eps") or 0),
             "local": n,
             "bytes": size,
+            "local_eps": len(_eps_now),
+            "local_min_ep": min(_eps_now) if _eps_now else 0,
+            "local_max_ep": max(_eps_now) if _eps_now else 0,
             "phase": ph.get("phase", "") if not s.get("archived") else "已完结",
             "msg": ph.get("msg", ""),
             "error": ph.get("msg", "") if ph.get("phase") == "失败" else "",
@@ -3463,6 +3595,7 @@ class TidyReq(BaseModel):
 def tidy_show(req: TidyReq):
     root = show_root(req.slug)
     moved = flatten_dir(root)
+    invalidate_cache(req.slug)
     n, size = local_stat(req.slug)
     return {"ok": True, "moved": moved, "files": n, "bytes": size}
 
@@ -3568,12 +3701,13 @@ def notify_test(req: NotifyReq | None = None):
     req = req or NotifyReq()
     title = req.title or "PanFollow·测试通知"
     body = req.body or "收到这条说明推送配置正确 ✅"
-    ok, msg = notify.send(title, body)
-    try:
-        store.add_notification(title, body, ok, msg, settings.get("notify_type", ""))
-    except Exception:
-        pass
-    return {"ok": ok, "detail": msg[:220]}
+    # 走 notify.notify()：失败会记进 failure_state，界面上能看到告警
+    notify.notify(title, body, dedup=False)
+    fs = notify.failure_state()
+    ok = fs.get("n", 0) == 0
+    msg = "" if ok else (fs.get("last") or "")
+    _STATUS_CACHE["ts"] = 0.0          # 让 /api/status 立刻反映新状态
+    return {"ok": ok, "detail": msg[:220], "fails": fs.get("n", 0)}
 
 
 class CancelReq(BaseModel):
